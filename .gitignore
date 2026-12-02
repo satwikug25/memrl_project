@@ -1,0 +1,6 @@
+.venv/
+.env
+results/
+logs/
+__pycache__/
+data/alfworld/
