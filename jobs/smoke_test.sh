@@ -1,9 +1,9 @@
 #!/bin/bash
 #SBATCH --account=ssm27-ic
-#SBATCH --partition=ic-express
+#SBATCH --partition=IllinoisComputes-GPU
 #SBATCH --gres=gpu:A100:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=64G
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
 #SBATCH --time=00:30:00
 #SBATCH --job-name=smoke
 #SBATCH --output=logs/%x-%j.out
