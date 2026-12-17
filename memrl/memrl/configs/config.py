@@ -11,6 +11,27 @@ from pathlib import Path
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 import yaml
 import json
+import re
+
+
+_ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+def _resolve_env_api_keys(config_data: Dict[str, Any]) -> None:
+    """[local addition] Let llm/embedding api_key be written as "${ENV_VAR}" so keys
+    never live in a config file. Only a value that is exactly "${NAME}" is touched;
+    any other value (e.g. the original "sk-REPLACE_ME") is left as is (no-op)."""
+    for section in ("llm", "embedding"):
+        sec = config_data.get(section)
+        if not isinstance(sec, dict):
+            continue
+        match = _ENV_REF.match(str(sec.get("api_key", "")))
+        if match:
+            name = match.group(1)
+            value = os.environ.get(name)
+            if not value:
+                raise ValueError(f"{section}.api_key refers to ${{{name}}}, but {name} is not set")
+            sec["api_key"] = value
 
 
 class LLMConfig(BaseModel):
@@ -288,7 +309,8 @@ class MempConfig(BaseModel):
             
             if config_data is None:
                 config_data = {}
-                
+
+            _resolve_env_api_keys(config_data)
             return cls(**config_data)
             
         except yaml.YAMLError as e:
