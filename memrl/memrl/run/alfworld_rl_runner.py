@@ -82,6 +82,10 @@ class AlfworldRunner(BaseRunner):
         self.ckpt_resume_path = ckpt_resume_path
         self.ckpt_resume_epoch = ckpt_resume_epoch
         self.baseline_mode = (baseline_mode or "").strip().lower() or None
+        # [local experiment hook] If set to a list (one entry per slot, each a list of memory
+        # dicts shaped like retrieve_query()["selected"]), _sample_from_batch injects these
+        # memories instead of retrieving. None (default) = original MemRL behavior.
+        self.forced_mems_per_slot: Optional[List[List[Dict[str, Any]]]] = None
         self.baseline_k = max(1, int(baseline_k))
         
         self.rl_config: Optional[RLConfig] = rl_config
@@ -776,32 +780,43 @@ class AlfworldRunner(BaseRunner):
             for res in results
         ]
 
-        # --- Retrieve initial memories for the batch ---
-        logger.info(f"Retrieving initial memories (k={self.retrieve_k}) for the batch in parallel...")
-        with ThreadPoolExecutor(max_workers=current_bs) as executor:
-            future_re_mems = [
-                executor.submit(
-                    self.memory_service.retrieve_query,
-                    desc,
-                    k=self.retrieve_k,
-                    # Align retrieval threshold knob across benchmarks: rl_config.sim_threshold (fallback tau).
-                    threshold=getattr(self.rl_config, "sim_threshold", getattr(self.rl_config, "tau", 0.0))
+        forced_mems = self.forced_mems_per_slot
+        if forced_mems is not None:
+            # [local experiment hook] use the given memories; no retrieval, no embedding calls.
+            if len(forced_mems) != current_bs:
+                raise ValueError(
+                    f"forced_mems_per_slot has {len(forced_mems)} entries but the batch has {current_bs} slots"
                 )
-                for desc in current_task_descs
-            ]
+            logger.info("Using forced memories for %d slots (retrieval skipped).", current_bs)
+            retrieved_mems_per_slot = [list(mems) for mems in forced_mems]
+            retrieved_queries_per_slot = [[] for _ in range(current_bs)]
+        else:
+            # --- Retrieve initial memories for the batch ---
+            logger.info(f"Retrieving initial memories (k={self.retrieve_k}) for the batch in parallel...")
+            with ThreadPoolExecutor(max_workers=current_bs) as executor:
+                future_re_mems = [
+                    executor.submit(
+                        self.memory_service.retrieve_query,
+                        desc,
+                        k=self.retrieve_k,
+                        # Align retrieval threshold knob across benchmarks: rl_config.sim_threshold (fallback tau).
+                        threshold=getattr(self.rl_config, "sim_threshold", getattr(self.rl_config, "tau", 0.0))
+                    )
+                    for desc in current_task_descs
+                ]
 
-            retrieved_mems_per_slot = []
-            retrieved_queries_per_slot = []
+                retrieved_mems_per_slot = []
+                retrieved_queries_per_slot = []
 
-            for future in future_re_mems:
-                result = future.result()
-                if isinstance(result, tuple): 
-                    mem, topk_queries = result[0]['selected'], result[1]
-                else:
-                    mem, topk_queries = [], []
+                for future in future_re_mems:
+                    result = future.result()
+                    if isinstance(result, tuple):
+                        mem, topk_queries = result[0]['selected'], result[1]
+                    else:
+                        mem, topk_queries = [], []
 
-                retrieved_mems_per_slot.append(mem)
-                retrieved_queries_per_slot.append(topk_queries)
+                    retrieved_mems_per_slot.append(mem)
+                    retrieved_queries_per_slot.append(topk_queries)
 
         retrieved_mems_per_slot = self.process_retrieve_mems(retrieved_mems_per_slot)
 
@@ -902,7 +917,10 @@ class AlfworldRunner(BaseRunner):
                         "steps": steps_per_slot[i],
                         "gamefile": current_gamefiles[i],
                     })
-                    
+                    if forced_mems is not None:
+                        # [local experiment hook] results come back in finish order; keep the slot.
+                        completed_experiences[-1]["slot"] = i
+
                     newly_finished_slots.append(i)
             if newly_finished_slots:
                 active_slots = [s for s in active_slots if s not in newly_finished_slots]
@@ -911,7 +929,10 @@ class AlfworldRunner(BaseRunner):
         final_slots_to_check = active_slots
         for i in final_slots_to_check:
             # A trajectory is incomplete if its message history exists but the game isn't marked done
-            if messages_per_slot[i] and not any(exp['task_description'] == current_task_descs[i] and exp['trajectory'] == messages_per_slot[i] for exp in completed_experiences):
+            # [local experiment hook] With forced memories, many slots run the same game, so two
+            # unfinished repeats can have identical histories; the de-dup check below would drop
+            # one of them. In that mode every unfinished slot is kept.
+            if messages_per_slot[i] and (forced_mems is not None or not any(exp['task_description'] == current_task_descs[i] and exp['trajectory'] == messages_per_slot[i] for exp in completed_experiences)):
                 completed_experiences.append({
                     "task_description": current_task_descs[i],
                     "trajectory": messages_per_slot[i],
@@ -921,6 +942,8 @@ class AlfworldRunner(BaseRunner):
                     "steps": steps_per_slot[i],
                     "gamefile": current_gamefiles[i],
                 })
+                if forced_mems is not None:
+                    completed_experiences[-1]["slot"] = i
 
         return completed_experiences
 
