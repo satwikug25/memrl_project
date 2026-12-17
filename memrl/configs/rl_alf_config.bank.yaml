@@ -1,0 +1,84 @@
+# BANK COPY of rl_alf_config.tiny.yaml: Phase 2 memory bank (355 train games x 3 sections, batch 32 as in the original). Snapshot saved after every section.
+# LLM provider configuration
+llm:
+  provider: "openai"
+  api_key: "EMPTY"                       # local vLLM server ignores the key
+  base_url: "http://localhost:8000/v1"   # vLLM started inside the Slurm job
+  model: "Qwen/Qwen3-8B"
+  temperature: 0
+  max_tokens: 4096
+
+# Embedding provider configuration  
+embedding:
+  provider: "openai"
+  api_key: "${OPENAI_API_KEY}"          # resolved from the environment at load time (never write the key here)
+  base_url: "https://api.openai.com/v1"
+  model: "text-embedding-3-large"
+  max_text_len: 4096
+
+# Memory system configuration
+memory:
+  # Strategy configuration (main combination from paper)
+  build_strategy: "proceduralization"
+  retrieve_strategy: "query"
+  update_strategy: "adjustment"
+  
+  # Memory parameters
+  k_retrieve: 5
+  max_keywords: 8
+  confidence_threshold: 0.0
+  memory_confidence: 100.0
+  add_similarity_threshold: 0.90 
+  # MemOS configuration
+  mos_config_path: "configs/mos_config_final.json"
+  user_id: "memrl_user"
+  sim_norm_mean: 0.5187
+  sim_norm_std: 0.1203
+
+# Environment-specific settings
+environment:
+  # ALFWorld settings
+  alfworld_config_path: "configs/envs/alfworld.yaml"
+  alfworld_env_type: "AlfredTWEnv"
+
+# Experiment configuration
+experiment:
+  random_seed: 42
+  enable_value_driven: true
+  experiment_name: 'alfworld_memrl_bank'  # Name for Trail.
+  mode: 'test'  # LOCAL: in this code 'test' still trains; it only skips the valid_seen evals (140 games before and after training)
+  num_sections: 3  # Number of sections (re-uses the same training set each section)
+  batch_size: 32  # Number of parallel environments for sampling.
+  dataset_ratio: 0.1  # Proportion of files randomly selected for training (rest used for validation)
+  few_shot_path: 'configs/alfworld/alfworld_examples.json'  # LOCAL: file lives here, not under data/ # path for alfworld examples
+  baseline_mode: none   # passk
+  baseline_k: 10
+
+  # Output settings
+  output_dir: "./results"
+  save_trajectories: true
+  save_memories: true
+  ckpt_eval_enabled: false
+  ckpt_eval_path: ""
+  ckpt_resume_enabled: false
+  ckpt_resume_path: ""
+  ckpt_resume_epoch: null
+
+# RL Configs:s
+rl_config:
+  epsilon: 0             # ε-greedy exploration probability
+  tau: 0.62              # unknown detection threshold on similarity
+  alpha: 0.3             # Q-learning step size
+  gamma: 0.0             # discount factor (single-step default)
+  q_init_pos: 0          # optimistic initialization
+  q_init_neg: 0          # negative q init
+  success_reward: 1.0
+  failure_reward: -1.0
+  sim_threshold: 0.62       # Retrieval filtering threshold (distinct from tau).
+  topk: 3                  # candidate set size for value-aware selection
+  novelty_threshold: 0.85  # similarity to treat as non-novel (merge)
+  recency_boost: 0.0     # optional recency weight
+  reward_merge_gain: 0.1 # gain for attributing success to close memories
+  q_min_threshold: -10
+  weight_sim: 0.5        # weight for similarity in combined score
+  weight_q: 0.5          # weight for Q-value in combined score
