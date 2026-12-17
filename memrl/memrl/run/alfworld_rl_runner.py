@@ -167,7 +167,8 @@ class AlfworldRunner(BaseRunner):
         
         # --- Evaluation Performance ---
         eval_df = results_df[~results_df['mode'].isin(['build', 'update'])]
-        if not eval_df.empty:
+        # Guard: with mode 'test' there are no eval rows, so 'after_section' does not exist (KeyError, job 13282269).
+        if not eval_df.empty and 'after_section' in eval_df.columns:
             logger.info("\n--- Evaluation Performance Summary ---")
 
             # Pivot table for Success Rate on Eval Sets
