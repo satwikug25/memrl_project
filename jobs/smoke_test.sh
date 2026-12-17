@@ -30,7 +30,7 @@ nvidia-smi
 
 # ---- start vLLM ----
 VLLM_LOG=../logs/vllm-$SLURM_JOB_ID.log
-vllm serve Qwen/Qwen3-8B --port 8000 --max-model-len 8192 > "$VLLM_LOG" 2>&1 &
+vllm serve Qwen/Qwen3-8B --port 8000 --max-model-len 32768 > "$VLLM_LOG" 2>&1 &
 VLLM_PID=$!
 trap 'kill $VLLM_PID 2>/dev/null' EXIT
 
