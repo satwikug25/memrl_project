@@ -87,11 +87,20 @@ def mem_success(mem) -> bool:
     return False
 
 
-def describe_mem(label, mem) -> dict:
+def source_key_map(memory_service) -> dict:
+    """memory_id -> short hash of the stored task description (dict_memory key) it is filed under.
+    MemRL files a memory under an existing key when descriptions are >= add_similarity_threshold similar,
+    so memories sharing a key come from similar tasks and share one similarity score."""
+    return {mid: hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+            for key, mids in (getattr(memory_service, "dict_memory", {}) or {}).items() for mid in mids}
+
+
+def describe_mem(label, mem, source_of=None) -> dict:
     content = mem.get("content") or ""
     return {
         "label": label,
         "memory_id": mem.get("memory_id"),
+        "source": (source_of or {}).get(mem.get("memory_id")),
         "similarity": float(mem.get("similarity", float("nan"))),
         "q_estimate": float(mem.get("q_estimate", float("nan"))),
         "score": float(mem.get("score", float("nan"))),
@@ -279,7 +288,142 @@ def parse_args():
     p.add_argument("--task_indices", default=None, help="comma-separated indices into the sorted valid_seen list")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no_trajectories", action="store_true", help="do not save per-slot action logs")
+    p.add_argument("--max_parallel", type=int, default=None,
+                   help="max slots per env batch (each batch is one game); default: all of a task's slots at once")
+    # Screening (off by default): pick pilot tasks whose success is neither ~0 nor ~1.
+    p.add_argument("--screen", type=int, default=0,
+                   help="number of candidate tasks to screen first (0 = no screening)")
+    p.add_argument("--screen_repeats", type=int, default=8, help="repeats of 'none' and 'ABC' per candidate")
+    p.add_argument("--screen_band", default="0.2,0.8",
+                   help="keep candidates whose pooled none+ABC success rate is inside this band")
+    p.add_argument("--pilot_tasks", type=int, default=10, help="tasks kept after screening")
     return p.parse_args()
+
+
+def choose_candidates(task_info, n, rng):
+    """Stratified sample: round-robin over task types, and within a type over the number of distinct
+    sources in MemRL's top-3 (1, 2, 3), so every type and every source mix is represented."""
+    buckets = {}
+    for ti, info in task_info.items():
+        buckets.setdefault(info["task_type"], {}).setdefault(info["n_sources"], []).append(ti)
+    for by_src in buckets.values():
+        for lst in by_src.values():
+            rng.shuffle(lst)
+    order, turn = [], {t: 0 for t in buckets}
+    while len(order) < n and any(l for by_src in buckets.values() for l in by_src.values()):
+        for t in sorted(buckets):  # one task per type per round
+            srcs = [s for s in sorted(buckets[t]) if buckets[t][s]]
+            if srcs and len(order) < n:
+                s = srcs[turn[t] % len(srcs)]  # rotate through this type's source mixes
+                turn[t] += 1
+                order.append(buckets[t][s].pop())
+    return order
+
+
+def select_pilot(screen_rows, k, band):
+    """Keep tasks whose pooled rate is inside the band, round-robin over task types (each type's tasks
+    ordered by closeness to 0.5, preferring an unseen source count). If fewer than k pass, fill with the
+    closest-to-0.5 of the rest and mark them."""
+    lo, hi = band
+    inside = [r for r in screen_rows if lo <= r["pooled_rate"] <= hi]
+    by_type = {}
+    for r in sorted(inside, key=lambda r: abs(r["pooled_rate"] - 0.5)):
+        by_type.setdefault(r["task_type"], []).append(r)
+    chosen, seen_src = [], set()
+    while len(chosen) < k and any(by_type.values()):
+        for t in sorted(by_type):
+            if not by_type[t] or len(chosen) >= k:
+                continue
+            lst = by_type[t]
+            pick = next((r for r in lst if r["n_sources"] not in seen_src), lst[0])
+            lst.remove(pick)
+            seen_src.add(pick["n_sources"])
+            if len(seen_src) == 3:
+                seen_src = set()
+            chosen.append(dict(pick, in_band=True))
+    if len(chosen) < k:
+        rest = sorted((r for r in screen_rows if r not in inside), key=lambda r: abs(r["pooled_rate"] - 0.5))
+        chosen += [dict(r, in_band=False) for r in rest[:k - len(chosen)]]
+    return chosen
+
+
+def screen_tasks(args, cfg, runner, memory_service, valid, source_of, threshold, out_dir, rng):
+    """Screening phase. For every valid_seen task, retrieve MemRL's top-3 (to know its source mix); pick
+    args.screen stratified candidates; play each in 'none' and 'ABC' args.screen_repeats times; keep
+    args.pilot_tasks tasks with pooled success inside the band. Writes screen.jsonl and selection.json."""
+    band = tuple(float(x) for x in args.screen_band.split(","))
+    descs = describe_games(runner, valid)
+    task_info = {}
+    for ti, gf in enumerate(valid):
+        mems = retrieve_top(memory_service, descs[norm(gf)], cfg.memory.k_retrieve, threshold)[:3]
+        if len(mems) == 3:
+            task_info[ti] = {"task_type": task_type_of(gf), "mems": mems,
+                             "n_sources": len({source_of.get(m.get("memory_id")) for m in mems}),
+                             "n_success_mems": sum(mem_success(m) for m in mems)}
+    candidates = choose_candidates(task_info, args.screen, rng)
+    logger.info("Screening %d candidates (none + ABC, %d repeats each): %s",
+                len(candidates), args.screen_repeats, candidates)
+
+    screen_path = out_dir / "screen.jsonl"
+    rows = []
+    if screen_path.exists():
+        with open(screen_path) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    done = {r["task_index"] for r in rows}
+    for ti in candidates:
+        if ti in done:
+            continue
+        info = task_info[ti]
+        slots = [(r, c) for r in range(args.screen_repeats) for c in ("none", "ABC")]
+        by_slot = run_slots(runner, valid[ti], [[] if c == "none" else info["mems"] for _, c in slots],
+                            args.max_parallel)
+        wins = {"none": 0, "ABC": 0}
+        n = {"none": 0, "ABC": 0}
+        for s, (_, c) in enumerate(slots):
+            t = by_slot.get(s)
+            if t is not None:
+                n[c] += 1
+                wins[c] += bool(t["success"])
+        row = {"task_index": ti, "gamefile": valid[ti], "task_type": info["task_type"],
+               "n_sources": info["n_sources"], "n_success_mems": info["n_success_mems"],
+               "memory_ids": [m.get("memory_id") for m in info["mems"]],
+               "none": f"{wins['none']}/{n['none']}", "ABC": f"{wins['ABC']}/{n['ABC']}",
+               "pooled_rate": (wins["none"] + wins["ABC"]) / max(1, n["none"] + n["ABC"])}
+        rows.append(row)
+        with open(screen_path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        logger.info("[screen %d] %s sources=%d none=%s ABC=%s pooled=%.2f", ti, row["task_type"],
+                    row["n_sources"], row["none"], row["ABC"], row["pooled_rate"])
+
+    chosen = select_pilot(rows, args.pilot_tasks, band)
+    selection = {"band": band, "pilot_tasks": args.pilot_tasks, "screen_repeats": args.screen_repeats,
+                 "n_screened": len(rows), "n_in_band": sum(band[0] <= r["pooled_rate"] <= band[1] for r in rows),
+                 "task_indices": [r["task_index"] for r in chosen], "chosen": chosen}
+    (out_dir / "selection.json").write_text(json.dumps(selection, indent=2))
+    logger.info("Selected %d pilot tasks (%d of %d screened were in band %s): %s",
+                len(chosen), selection["n_in_band"], len(rows), band, selection["task_indices"])
+    return selection["task_indices"]
+
+
+def run_slots(runner, gamefile, mems_per_slot, max_parallel):
+    """Run one game in len(mems_per_slot) slots, in batches of at most max_parallel (all slots of a batch
+    play the same game). Returns {slot index: trajectory dict}."""
+    n = len(mems_per_slot)
+    step = max_parallel or n
+    by_slot = {}
+    for start in range(0, n, step):
+        chunk = mems_per_slot[start:start + step]
+        runner.forced_mems_per_slot = chunk
+        env = None
+        try:
+            env = runner.envs_built([gamefile] * len(chunk), task_type="eval")
+            for t in runner._sample_from_batch(env):
+                by_slot[start + t["slot"]] = t
+        finally:
+            runner.forced_mems_per_slot = None
+            if env is not None:
+                env.close()
+    return by_slot
 
 
 def main():
@@ -308,6 +452,7 @@ def main():
         n_mems = sum(len(v) for v in (memory_service.dict_memory or {}).values())
         logger.info("Loaded bank from section %s: %d task queries, %d memories", ckpt_id, n_queries, n_mems)
         block_writes(memory_service)
+        source_of = source_key_map(memory_service)
 
         with open(project_root / cfg.experiment.few_shot_path, "r", encoding="utf-8") as f:
             agent = MempAgent(llm_provider=llm, few_shot_examples=json.load(f))
@@ -325,6 +470,16 @@ def main():
         else:
             end = len(valid) if args.num_tasks is None else min(len(valid), args.task_offset + args.num_tasks)
             idxs = list(range(args.task_offset, end))
+
+        # ---------------- optional screening: choose pilot tasks with mid-range success ----------------
+        selection_path = out_dir / "selection.json"
+        if args.screen and not args.task_indices:
+            if selection_path.exists():
+                idxs = json.loads(selection_path.read_text())["task_indices"]
+                logger.info("Screening already done; using %s: %s", selection_path, idxs)
+            else:
+                idxs = screen_tasks(args, cfg, runner, memory_service, valid, source_of, threshold,
+                                    out_dir, rng)
 
         done = set()
         if results_path.exists():
@@ -368,7 +523,9 @@ def main():
             mems = retrieve_top(memory_service, desc, cfg.memory.k_retrieve, threshold)
             record["retrieval"] = {
                 "n_selected": len(mems),
-                "selected": [describe_mem(LABELS[j] if j < 3 else f"extra{j}", m) for j, m in enumerate(mems)],
+                "n_sources": len({source_of.get(m.get("memory_id")) for m in mems[:3]}),
+                "selected": [describe_mem(LABELS[j] if j < 3 else f"extra{j}", m, source_of)
+                             for j, m in enumerate(mems)],
             }
             if len(mems) < 3:
                 record["status"] = "skipped_fewer_than_3_memories"
@@ -388,7 +545,7 @@ def main():
                 "shuffle_changes_prompt": shuffle_changes,
                 "other_type": {
                     "donor_gamefile": donor, "donor_task_type": task_type_of(donor),
-                    "memories": [describe_mem(f"X{j}", m) for j, m in enumerate(other)],
+                    "memories": [describe_mem(f"X{j}", m, source_of) for j, m in enumerate(other)],
                 },
             }
 
@@ -400,17 +557,7 @@ def main():
             all_ids = {m.get("memory_id") for ms in cond_mems.values() for m in ms}
             q_before = {mid: memory_service._q_cache.get(mid) for mid in all_ids}
 
-            runner.forced_mems_per_slot = [cond_mems[c] for _, c in slots]
-            env = None
-            try:
-                env = runner.envs_built([gamefile] * len(slots), task_type="eval")
-                trajs = runner._sample_from_batch(env)
-            finally:
-                runner.forced_mems_per_slot = None
-                if env is not None:
-                    env.close()
-
-            by_slot = {t["slot"]: t for t in trajs}
+            by_slot = run_slots(runner, gamefile, [cond_mems[c] for _, c in slots], args.max_parallel)
             slot_rows, traj_rows = [], []
             for s, (r, c) in enumerate(slots):
                 t = by_slot.get(s)
