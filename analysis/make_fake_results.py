@@ -66,7 +66,8 @@ def main():
             "label": x, "memory_id": f"fake-{ti}-{x}",
             "similarity": rng.uniform(0.62, 0.9),
             "q_estimate": 2.0 * e[x] + rng.gauss(0, 0.05),
-            "score": 0.0, "similarity_z": 0.0, "q_z": 0.0, "mem_success": True,
+            "score": 0.0, "similarity_z": 0.0, "q_z": 0.0, "mem_success": x != "C",
+            "source": "srcAB" if x in "AB" else "srcC",  # A and B share a source, C does not
             "content_sha1": "", "content_preview": "FAKE",
         } for x in LABELS]
 
@@ -85,7 +86,7 @@ def main():
         lines.append({
             "task_index": ti, "gamefile": f"FAKE/{ti}", "task_type": TASK_TYPES[ti % 6],
             "task_description": "FAKE", "repeats": args.repeats, "temperature": 0.7, "max_steps": 30,
-            "retrieval": {"n_selected": 3, "selected": mems},
+            "retrieval": {"n_selected": 3, "n_sources": 2, "selected": mems},
             "controls": {"shuffled_order": ["B", "C", "A"], "shuffle_changes_prompt": True,
                          "other_type": {"donor_gamefile": "FAKE", "donor_task_type": "x", "memories": []}},
             "slots": slots, "missing_slots": [0] if ti == 1 else [], "q_unchanged": True, "status": "ok",
